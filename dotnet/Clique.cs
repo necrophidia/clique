@@ -151,7 +151,7 @@ internal static partial class SqlSafe
     private static partial Regex IdentifierPattern();
 
     // Detects SQL injection attempts in select expressions.
-    [GeneratedRegex(@"(?i)(;|--|\b(union|drop|alter|truncate|exec|execute)\b)")]
+    [GeneratedRegex(@"(?i)(;|--|\b(union|select|insert|update|delete|drop|alter|truncate|create|merge|grant|revoke|exec|execute)\b)")]
     private static partial Regex DangerousPattern();
 
     internal static void ValidateIdentifier(string name)

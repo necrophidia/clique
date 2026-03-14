@@ -39,7 +39,7 @@ import (
 var identifierPattern = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_.]*\*?$`)
 
 // dangerousPattern detects SQL injection attempts in select expressions.
-var dangerousPattern = regexp.MustCompile(`(?i)(;|--|\b(union|drop|alter|truncate|exec|execute)\b)`)
+var dangerousPattern = regexp.MustCompile(`(?i)(;|--|\b(union|select|insert|update|delete|drop|alter|truncate|create|merge|grant|revoke|exec|execute)\b)`)
 
 // validateExpression checks that a SQL expression does not contain injection patterns.
 func validateExpression(expr string) error {

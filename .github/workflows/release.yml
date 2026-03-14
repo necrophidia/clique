@@ -66,14 +66,11 @@ jobs:
       - name: Test
         run: go test -race ./...
 
-  dotnet-build:
-    name: .NET Build & Pack
-    needs: version
+  release:
+    name: Build, Release & Publish
+    needs: [version, go-build]
     if: needs.version.outputs.should_release == 'true'
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: dotnet
     steps:
       - uses: actions/checkout@v5
 
@@ -82,35 +79,15 @@ jobs:
           dotnet-version: "8.0.x"
 
       - name: Restore
-        run: dotnet restore
+        run: dotnet restore dotnet/Clique.csproj
 
       - name: Build
-        run: dotnet build --no-restore -c Release
+        run: dotnet build dotnet/Clique.csproj --no-restore -c Release
 
       - name: Pack
         run: |
           VERSION=$(echo "${{ needs.version.outputs.tag }}" | sed 's/^v//')
-          dotnet pack -c Release -o ./artifacts /p:PackageVersion=${VERSION}
-
-      - name: Upload NuGet package
-        uses: actions/upload-artifact@v6
-        with:
-          name: nuget-package
-          path: dotnet/artifacts/*.nupkg
-
-  release:
-    name: Create Release
-    needs: [version, go-build, dotnet-build]
-    if: needs.version.outputs.should_release == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-
-      - name: Download NuGet package
-        uses: actions/download-artifact@v6
-        with:
-          name: nuget-package
-          path: artifacts
+          dotnet pack dotnet/Clique.csproj -c Release -o ./artifacts /p:PackageVersion=${VERSION}
 
       - name: Create GitHub Release
         env:
@@ -120,10 +97,6 @@ jobs:
             --title "${{ needs.version.outputs.tag }}" \
             --generate-notes \
             artifacts/*.nupkg
-
-      - uses: actions/setup-dotnet@v5
-        with:
-          dotnet-version: "8.0.x"
 
       - name: Publish to NuGet
         run: dotnet nuget push artifacts/*.nupkg --api-key ${{ secrets.NUGET_API_KEY }} --source https://api.nuget.org/v3/index.json --skip-duplicate

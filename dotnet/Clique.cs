@@ -595,38 +595,30 @@ public class Query<T>
         {
             var connector = parts.Count == 0 ? "" : (f.IsOr ? " OR " : " AND ");
 
-            switch (f.Operator)
+            if (f.Operator is Op.IsNull or Op.IsNotNull)
             {
-                case Op.IsNull:
-                case Op.IsNotNull:
-                    parts.Add($"{connector}{f.Column} {f.Operator}");
-                    break;
-
-                case Op.In:
-                case Op.NotIn:
-                {
-                    var values = ToList(f.Value);
-                    var paramNames = new List<string>();
-                    foreach (var v in values)
-                    {
-                        var paramName = $"{prefix}{idx}";
-                        paramNames.Add($":{paramName}");
-                        parameters.Add(new OracleParameter(paramName, v ?? DBNull.Value));
-                        idx++;
-                    }
-
-                    parts.Add($"{connector}{f.Column} {f.Operator} ({string.Join(", ", paramNames)})");
-                    break;
-                }
-
-                default:
+                parts.Add($"{connector}{f.Column} {f.Operator}");
+            }
+            else if (f.Operator is Op.In or Op.NotIn)
+            {
+                var values = ToList(f.Value);
+                var paramNames = new List<string>();
+                foreach (var v in values)
                 {
                     var paramName = $"{prefix}{idx}";
-                    parts.Add($"{connector}{f.Column} {f.Operator} :{paramName}");
-                    parameters.Add(new OracleParameter(paramName, f.Value ?? DBNull.Value));
+                    paramNames.Add($":{paramName}");
+                    parameters.Add(new OracleParameter(paramName, v ?? DBNull.Value));
                     idx++;
-                    break;
                 }
+
+                parts.Add($"{connector}{f.Column} {f.Operator} ({string.Join(", ", paramNames)})");
+            }
+            else
+            {
+                var paramName = $"{prefix}{idx}";
+                parts.Add($"{connector}{f.Column} {f.Operator} :{paramName}");
+                parameters.Add(new OracleParameter(paramName, f.Value ?? DBNull.Value));
+                idx++;
             }
         }
 

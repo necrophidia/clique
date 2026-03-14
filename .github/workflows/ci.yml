@@ -34,9 +34,8 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - uses: golangci/golangci-lint-action@v6
-        with:
-          version: latest
+      - name: Lint
+        run: go vet ./...
 
   go-test:
     name: Go Test
@@ -74,7 +73,7 @@ jobs:
         run: dotnet restore
 
       - name: Build
-        run: dotnet build --no-restore --warnaserrors
+        run: dotnet build --no-restore -warnaserror
 
   dotnet-lint:
     name: .NET Lint

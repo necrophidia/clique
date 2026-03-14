@@ -93,7 +93,7 @@ jobs:
           dotnet pack -c Release -o ./artifacts /p:PackageVersion=${VERSION}
 
       - name: Upload NuGet package
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v6
         with:
           name: nuget-package
           path: dotnet/artifacts/*.nupkg
@@ -107,18 +107,19 @@ jobs:
       - uses: actions/checkout@v5
 
       - name: Download NuGet package
-        uses: actions/download-artifact@v5
+        uses: actions/download-artifact@v6
         with:
           name: nuget-package
           path: artifacts
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ needs.version.outputs.tag }}
-          name: ${{ needs.version.outputs.tag }}
-          generate_release_notes: true
-          files: artifacts/*.nupkg
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ needs.version.outputs.tag }}" \
+            --title "${{ needs.version.outputs.tag }}" \
+            --generate-notes \
+            artifacts/*.nupkg
 
       - uses: actions/setup-dotnet@v5
         with:

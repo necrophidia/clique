@@ -70,11 +70,19 @@ public sealed class DB : IDisposable
             command.Parameters.Add(new OracleParameter($"p{i}", args[i] ?? DBNull.Value));
         }
 
+        return WithTransaction(command, cmd => cmd.ExecuteNonQuery());
+    }
+
+    /// <summary>
+    /// Executes a command within a transaction, handling commit and rollback.
+    /// </summary>
+    internal T WithTransaction<T>(OracleCommand command, Func<OracleCommand, T> action)
+    {
         using var tx = _connection.BeginTransaction(IsolationLevel.ReadCommitted);
         command.Transaction = tx;
         try
         {
-            var result = command.ExecuteNonQuery();
+            var result = action(command);
             tx.Commit();
             return result;
         }
@@ -146,12 +154,14 @@ public static class JoinType
 internal static partial class SqlSafe
 {
     // Matches valid SQL identifiers: alphanumeric, underscores, dots (for schema.table),
-    // and optional star (*) for SELECT *. Prevents SQL injection via identifier interpolation.
-    [GeneratedRegex(@"^[a-zA-Z_][a-zA-Z0-9_.]*\*?$")]
+    // and optional trailing .* for SELECT *. Dots must separate valid identifier segments
+    // (no consecutive or trailing dots). Prevents SQL injection via identifier interpolation.
+    [GeneratedRegex(@"^[a-zA-Z_][a-zA-Z0-9_]*(\.[a-zA-Z_][a-zA-Z0-9_]*)*(\.\*)?$")]
     private static partial Regex IdentifierPattern();
 
-    // Detects SQL injection attempts in select expressions.
-    [GeneratedRegex(@"(?i)(;|--|\b(union|select|insert|update|delete|drop|alter|truncate|create|merge|grant|revoke|exec|execute)\b)")]
+    // Detects SQL injection attempts in select expressions,
+    // including SQL keywords, statement terminators, comments, and string literals.
+    [GeneratedRegex(@"(?i)(;|--|'|/\*|\*/|\b(union|select|insert|update|delete|drop|alter|truncate|create|merge|grant|revoke|exec|execute)\b)")]
     private static partial Regex DangerousPattern();
 
     internal static void ValidateIdentifier(string name)
@@ -441,19 +451,12 @@ public class Query<T>
         command.BindByName = true;
         command.Parameters.AddRange(parameters.ToArray());
 
-        using var tx = _db.Connection.BeginTransaction(IsolationLevel.ReadCommitted);
-        command.Transaction = tx;
-        try
+        _db.WithTransaction(command, cmd =>
         {
-            command.ExecuteNonQuery();
-            tx.Commit();
-            return returnParam?.Value is DBNull ? null : returnParam?.Value;
-        }
-        catch
-        {
-            tx.Rollback();
-            throw;
-        }
+            cmd.ExecuteNonQuery();
+            return 0;
+        });
+        return returnParam?.Value is DBNull ? null : returnParam?.Value;
     }
 
     /// <summary>
@@ -498,19 +501,7 @@ public class Query<T>
         command.BindByName = true;
         command.Parameters.AddRange(parameters.ToArray());
 
-        using var tx = _db.Connection.BeginTransaction(IsolationLevel.ReadCommitted);
-        command.Transaction = tx;
-        try
-        {
-            var result = command.ExecuteNonQuery();
-            tx.Commit();
-            return result;
-        }
-        catch
-        {
-            tx.Rollback();
-            throw;
-        }
+        return _db.WithTransaction(command, cmd => cmd.ExecuteNonQuery());
     }
 
     /// <summary>
@@ -529,19 +520,7 @@ public class Query<T>
         command.BindByName = true;
         command.Parameters.AddRange(parameters.ToArray());
 
-        using var tx = _db.Connection.BeginTransaction(IsolationLevel.ReadCommitted);
-        command.Transaction = tx;
-        try
-        {
-            var result = command.ExecuteNonQuery();
-            tx.Commit();
-            return result;
-        }
-        catch
-        {
-            tx.Rollback();
-            throw;
-        }
+        return _db.WithTransaction(command, cmd => cmd.ExecuteNonQuery());
     }
 
     // --- Internal query building ---
@@ -627,17 +606,8 @@ public class Query<T>
 
     private static List<object?> ToList(object? value)
     {
-        if (value is IEnumerable<object?> enumerable)
-            return enumerable.ToList();
-
-        if (value is IEnumerable<string> strings)
-            return strings.Cast<object?>().ToList();
-
-        if (value is IEnumerable<int> ints)
-            return ints.Cast<object?>().ToList();
-
-        if (value is IEnumerable<long> longs)
-            return longs.Cast<object?>().ToList();
+        if (value is System.Collections.IEnumerable enumerable and not string)
+            return enumerable.Cast<object?>().ToList();
 
         return [value];
     }

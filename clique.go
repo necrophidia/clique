@@ -27,6 +27,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"reflect"
 	"regexp"
 	"strings"
 
@@ -34,12 +35,14 @@ import (
 )
 
 // identifierPattern matches valid SQL identifiers: alphanumeric, underscores,
-// dots (for schema.table or table.column), and optional star (*) for SELECT *.
+// dots (for schema.table or table.column), and optional trailing .* for SELECT *.
+// Dots must separate valid identifier segments (no consecutive or trailing dots).
 // This prevents SQL injection through identifier interpolation.
-var identifierPattern = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_.]*\*?$`)
+var identifierPattern = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*(\.[a-zA-Z_][a-zA-Z0-9_]*)*(\.\*)?$`)
 
-// dangerousPattern detects SQL injection attempts in select expressions.
-var dangerousPattern = regexp.MustCompile(`(?i)(;|--|\b(union|select|insert|update|delete|drop|alter|truncate|create|merge|grant|revoke|exec|execute)\b)`)
+// dangerousPattern detects SQL injection attempts in select expressions,
+// including SQL keywords, statement terminators, comments, and string literals.
+var dangerousPattern = regexp.MustCompile(`(?i)(;|--|'|/\*|\*/|\b(union|select|insert|update|delete|drop|alter|truncate|create|merge|grant|revoke|exec|execute)\b)`)
 
 // validateExpression checks that a SQL expression does not contain injection patterns.
 func validateExpression(expr string) error {
@@ -115,7 +118,7 @@ type (
 	filter struct {
 		column   string
 		operator FilterOperator
-		value    interface{}
+		value    any
 		isOr     bool
 	}
 
@@ -214,29 +217,41 @@ func (db *DB) Conn() *sql.DB {
 	return db.conn
 }
 
+// withTx executes a function within a transaction, handling commit and rollback.
+func (db *DB) withTx(fn func(tx *sql.Tx) error) error {
+	tx, err := db.conn.Begin()
+	if err != nil {
+		return fmt.Errorf("clique: begin transaction: %w", err)
+	}
+	if err = fn(tx); err != nil {
+		tx.Rollback()
+		return err
+	}
+	if err = tx.Commit(); err != nil {
+		return fmt.Errorf("clique: commit: %w", err)
+	}
+	return nil
+}
+
 // Execute runs a raw SQL statement with parameterized arguments.
 // Returns the number of rows affected.
 //
 // Example:
 //
 //	affected, err := db.Execute("UPDATE users SET status = :1 WHERE id = :2", "inactive", 42)
-func (db *DB) Execute(query string, args ...interface{}) (int64, error) {
-	tx, err := db.conn.Begin()
+func (db *DB) Execute(query string, args ...any) (int64, error) {
+	var result sql.Result
+	err := db.withTx(func(tx *sql.Tx) error {
+		var execErr error
+		result, execErr = tx.Exec(query, args...)
+		if execErr != nil {
+			log.Println("clique", "execute", "error", execErr)
+		}
+		return execErr
+	})
 	if err != nil {
-		return 0, fmt.Errorf("clique: begin transaction: %w", err)
-	}
-
-	result, err := tx.Exec(query, args...)
-	if err != nil {
-		tx.Rollback()
-		log.Println("clique", "execute", "error", err)
 		return 0, err
 	}
-
-	if err = tx.Commit(); err != nil {
-		return 0, fmt.Errorf("clique: commit: %w", err)
-	}
-
 	return result.RowsAffected()
 }
 
@@ -321,21 +336,8 @@ func (qb *QueryBuilder[T]) WithColumns(columns ...string) *QueryBuilder[T] {
 //	    WithFilter("age", clique.OpGreaterEqual, 18).
 //	    WithScanner(scanUser).
 //	    Select()
-func (qb *QueryBuilder[T]) WithFilter(column string, operator FilterOperator, value interface{}) *QueryBuilder[T] {
-	if qb.err == nil {
-		if err := validateIdentifier(column); err != nil {
-			qb.err = err
-		} else if !validOperators[operator] {
-			qb.err = fmt.Errorf("clique: invalid operator %q", string(operator))
-		}
-	}
-	qb.filters = append(qb.filters, filter{
-		column:   column,
-		operator: operator,
-		value:    value,
-		isOr:     false,
-	})
-	return qb
+func (qb *QueryBuilder[T]) WithFilter(column string, operator FilterOperator, value any) *QueryBuilder[T] {
+	return qb.addFilter(column, operator, value, false)
 }
 
 // WithOrFilter adds a filter condition joined with OR instead of AND.
@@ -349,7 +351,11 @@ func (qb *QueryBuilder[T]) WithFilter(column string, operator FilterOperator, va
 //	    WithOrFilter("role", clique.OpEqual, "admin").
 //	    WithScanner(scanUser).
 //	    Select()
-func (qb *QueryBuilder[T]) WithOrFilter(column string, operator FilterOperator, value interface{}) *QueryBuilder[T] {
+func (qb *QueryBuilder[T]) WithOrFilter(column string, operator FilterOperator, value any) *QueryBuilder[T] {
+	return qb.addFilter(column, operator, value, true)
+}
+
+func (qb *QueryBuilder[T]) addFilter(column string, operator FilterOperator, value any, isOr bool) *QueryBuilder[T] {
 	if qb.err == nil {
 		if err := validateIdentifier(column); err != nil {
 			qb.err = err
@@ -361,7 +367,7 @@ func (qb *QueryBuilder[T]) WithOrFilter(column string, operator FilterOperator, 
 		column:   column,
 		operator: operator,
 		value:    value,
-		isOr:     true,
+		isOr:     isOr,
 	})
 	return qb
 }
@@ -589,15 +595,14 @@ func (qb *QueryBuilder[T]) Count() (int64, error) {
 	}
 
 	var sb strings.Builder
-	var args []interface{}
+	var args []any
 	paramIdx := 1
 
 	sb.WriteString("SELECT COUNT(*) FROM ")
 	sb.WriteString(qb.table)
 
 	qb.writeJoins(&sb)
-	paramIdx = qb.writeWhere(&sb, &args, paramIdx)
-	_ = paramIdx
+	qb.writeWhere(&sb, &args, paramIdx)
 
 	var count int64
 	err := qb.db.conn.QueryRow(sb.String(), args...).Scan(&count)
@@ -620,12 +625,12 @@ func (qb *QueryBuilder[T]) Count() (int64, error) {
 //
 // Example:
 //
-//	id, err := clique.Query[User](db, "users").Insert(map[string]interface{}{
+//	id, err := clique.Query[User](db, "users").Insert(map[string]any{
 //	    "name":   "John Doe",
 //	    "email":  "john@example.com",
 //	    "status": "active",
 //	}, "id")
-func (qb *QueryBuilder[T]) Insert(data map[string]interface{}, returningColumn string) (interface{}, error) {
+func (qb *QueryBuilder[T]) Insert(data map[string]any, returningColumn string) (any, error) {
 	if qb.err != nil {
 		return nil, qb.err
 	}
@@ -646,7 +651,7 @@ func (qb *QueryBuilder[T]) Insert(data map[string]interface{}, returningColumn s
 	var sb strings.Builder
 	columns := make([]string, 0, len(data))
 	placeholders := make([]string, 0, len(data))
-	args := make([]interface{}, 0, len(data))
+	args := make([]any, 0, len(data))
 	paramIdx := 1
 
 	for col, val := range data {
@@ -664,51 +669,26 @@ func (qb *QueryBuilder[T]) Insert(data map[string]interface{}, returningColumn s
 	sb.WriteString(strings.Join(placeholders, ", "))
 	sb.WriteString(")")
 
+	var returnedID any
 	if returningColumn != "" {
 		sb.WriteString(" RETURNING ")
 		sb.WriteString(returningColumn)
-		sb.WriteString(" INTO :")
-		sb.WriteString(fmt.Sprintf("%d", paramIdx))
-
-		var returnedID interface{}
+		fmt.Fprintf(&sb, " INTO :%d", paramIdx)
 		args = append(args, sql.Named(fmt.Sprintf("%d", paramIdx), sql.Out{Dest: &returnedID}))
-
-		tx, err := qb.db.conn.Begin()
-		if err != nil {
-			return nil, fmt.Errorf("clique: begin transaction: %w", err)
-		}
-
-		_, err = tx.Exec(sb.String(), args...)
-		if err != nil {
-			tx.Rollback()
-			log.Println("clique", qb.table, "insert-error", err)
-			return nil, err
-		}
-
-		if err = tx.Commit(); err != nil {
-			return nil, fmt.Errorf("clique: commit: %w", err)
-		}
-
-		return returnedID, nil
 	}
 
-	tx, err := qb.db.conn.Begin()
+	err := qb.db.withTx(func(tx *sql.Tx) error {
+		_, execErr := tx.Exec(sb.String(), args...)
+		if execErr != nil {
+			log.Println("clique", qb.table, "insert-error", execErr)
+		}
+		return execErr
+	})
 	if err != nil {
-		return nil, fmt.Errorf("clique: begin transaction: %w", err)
-	}
-
-	_, err = tx.Exec(sb.String(), args...)
-	if err != nil {
-		tx.Rollback()
-		log.Println("clique", qb.table, "insert-error", err)
 		return nil, err
 	}
 
-	if err = tx.Commit(); err != nil {
-		return nil, fmt.Errorf("clique: commit: %w", err)
-	}
-
-	return nil, nil
+	return returnedID, nil
 }
 
 // Update updates rows matching the current query filters.
@@ -718,11 +698,11 @@ func (qb *QueryBuilder[T]) Insert(data map[string]interface{}, returningColumn s
 //
 //	affected, err := clique.Query[User](db, "users").
 //	    WithFilter("id", clique.OpEqual, 42).
-//	    Update(map[string]interface{}{
+//	    Update(map[string]any{
 //	        "status": "inactive",
 //	        "name":   "Updated Name",
 //	    })
-func (qb *QueryBuilder[T]) Update(data map[string]interface{}) (int64, error) {
+func (qb *QueryBuilder[T]) Update(data map[string]any) (int64, error) {
 	if qb.err != nil {
 		return 0, qb.err
 	}
@@ -736,7 +716,7 @@ func (qb *QueryBuilder[T]) Update(data map[string]interface{}) (int64, error) {
 	}
 
 	var sb strings.Builder
-	args := make([]interface{}, 0, len(data)+len(qb.filters))
+	args := make([]any, 0, len(data)+len(qb.filters))
 	paramIdx := 1
 
 	sb.WriteString("UPDATE ")
@@ -751,25 +731,20 @@ func (qb *QueryBuilder[T]) Update(data map[string]interface{}) (int64, error) {
 	}
 	sb.WriteString(strings.Join(setClauses, ", "))
 
-	paramIdx = qb.writeWhere(&sb, &args, paramIdx)
-	_ = paramIdx
+	qb.writeWhere(&sb, &args, paramIdx)
 
-	tx, err := qb.db.conn.Begin()
+	var result sql.Result
+	err := qb.db.withTx(func(tx *sql.Tx) error {
+		var execErr error
+		result, execErr = tx.Exec(sb.String(), args...)
+		if execErr != nil {
+			log.Println("clique", qb.table, "update-error", execErr)
+		}
+		return execErr
+	})
 	if err != nil {
-		return 0, fmt.Errorf("clique: begin transaction: %w", err)
-	}
-
-	result, err := tx.Exec(sb.String(), args...)
-	if err != nil {
-		tx.Rollback()
-		log.Println("clique", qb.table, "update-error", err)
 		return 0, err
 	}
-
-	if err = tx.Commit(); err != nil {
-		return 0, fmt.Errorf("clique: commit: %w", err)
-	}
-
 	return result.RowsAffected()
 }
 
@@ -795,38 +770,33 @@ func (qb *QueryBuilder[T]) Delete() (int64, error) {
 	}
 
 	var sb strings.Builder
-	var args []interface{}
+	var args []any
 	paramIdx := 1
 
 	sb.WriteString("DELETE FROM ")
 	sb.WriteString(qb.table)
 
-	paramIdx = qb.writeWhere(&sb, &args, paramIdx)
-	_ = paramIdx
+	qb.writeWhere(&sb, &args, paramIdx)
 
-	tx, err := qb.db.conn.Begin()
+	var result sql.Result
+	err := qb.db.withTx(func(tx *sql.Tx) error {
+		var execErr error
+		result, execErr = tx.Exec(sb.String(), args...)
+		if execErr != nil {
+			log.Println("clique", qb.table, "delete-error", execErr)
+		}
+		return execErr
+	})
 	if err != nil {
-		return 0, fmt.Errorf("clique: begin transaction: %w", err)
-	}
-
-	result, err := tx.Exec(sb.String(), args...)
-	if err != nil {
-		tx.Rollback()
-		log.Println("clique", qb.table, "delete-error", err)
 		return 0, err
 	}
-
-	if err = tx.Commit(); err != nil {
-		return 0, fmt.Errorf("clique: commit: %w", err)
-	}
-
 	return result.RowsAffected()
 }
 
 // buildSelect constructs the full SELECT query string and argument list.
-func (qb *QueryBuilder[T]) buildSelect() (string, []interface{}) {
+func (qb *QueryBuilder[T]) buildSelect() (string, []any) {
 	var sb strings.Builder
-	var args []interface{}
+	var args []any
 	paramIdx := 1
 
 	sb.WriteString("SELECT ")
@@ -841,8 +811,7 @@ func (qb *QueryBuilder[T]) buildSelect() (string, []interface{}) {
 	sb.WriteString(qb.table)
 
 	qb.writeJoins(&sb)
-	paramIdx = qb.writeWhere(&sb, &args, paramIdx)
-	_ = paramIdx
+	qb.writeWhere(&sb, &args, paramIdx)
 	qb.writeGroupBy(&sb)
 	qb.writeOrderBy(&sb)
 	qb.writePagination(&sb)
@@ -865,7 +834,7 @@ func (qb *QueryBuilder[T]) writeJoins(sb *strings.Builder) {
 }
 
 // writeWhere appends WHERE clauses with parameterized placeholders.
-func (qb *QueryBuilder[T]) writeWhere(sb *strings.Builder, args *[]interface{}, paramIdx int) int {
+func (qb *QueryBuilder[T]) writeWhere(sb *strings.Builder, args *[]any, paramIdx int) int {
 	if len(qb.filters) == 0 {
 		return paramIdx
 	}
@@ -907,7 +876,7 @@ func (qb *QueryBuilder[T]) writeWhere(sb *strings.Builder, args *[]interface{}, 
 			sb.WriteString(f.column)
 			sb.WriteString(" ")
 			sb.WriteString(string(f.operator))
-			sb.WriteString(fmt.Sprintf(" :%d", paramIdx))
+			fmt.Fprintf(sb, " :%d", paramIdx)
 			*args = append(*args, f.value)
 			paramIdx++
 		}
@@ -947,47 +916,26 @@ func (qb *QueryBuilder[T]) writeOrderBy(sb *strings.Builder) {
 // writePagination appends Oracle 12c+ OFFSET/FETCH pagination.
 func (qb *QueryBuilder[T]) writePagination(sb *strings.Builder) {
 	if qb.offset > 0 {
-		sb.WriteString(fmt.Sprintf(" OFFSET %d ROWS", qb.offset))
+		fmt.Fprintf(sb, " OFFSET %d ROWS", qb.offset)
 	}
 	if qb.limit > 0 {
 		if qb.offset == 0 {
 			sb.WriteString(" OFFSET 0 ROWS")
 		}
-		sb.WriteString(fmt.Sprintf(" FETCH FIRST %d ROWS ONLY", qb.limit))
+		fmt.Fprintf(sb, " FETCH FIRST %d ROWS ONLY", qb.limit)
 	}
 }
 
-// toSlice converts an interface{} to []interface{}.
-// Supports []string, []int, []int64, []float64, and []interface{}.
-func toSlice(value interface{}) []interface{} {
-	switch v := value.(type) {
-	case []interface{}:
-		return v
-	case []string:
-		result := make([]interface{}, len(v))
-		for i, s := range v {
-			result[i] = s
-		}
-		return result
-	case []int:
-		result := make([]interface{}, len(v))
-		for i, n := range v {
-			result[i] = n
-		}
-		return result
-	case []int64:
-		result := make([]interface{}, len(v))
-		for i, n := range v {
-			result[i] = n
-		}
-		return result
-	case []float64:
-		result := make([]interface{}, len(v))
-		for i, n := range v {
-			result[i] = n
-		}
-		return result
-	default:
-		return []interface{}{value}
+// toSlice converts any slice type to []any using reflection.
+// Non-slice values are wrapped in a single-element slice.
+func toSlice(value any) []any {
+	v := reflect.ValueOf(value)
+	if v.Kind() != reflect.Slice {
+		return []any{value}
 	}
+	result := make([]any, v.Len())
+	for i := range result {
+		result[i] = v.Index(i).Interface()
+	}
+	return result
 }
